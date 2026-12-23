@@ -179,6 +179,16 @@ namespace RunNEL.Component
             NotificationHost.ShowGlobal("正在准备游戏资源...", ToastLevel.Success);
             await RunOnStaAsync(() => new SelectAccount().Execute(accId));
 
+            // 租赁服若有整合包组件，同样在进服前拉取解压
+            var packProgress = new Progress<string>(s => NotificationHost.ShowGlobal(s, ToastLevel.Normal));
+            var pack = await ServerModPack.EnsureForAccountAsync(accId, _serverId, packProgress);
+            if (!pack.Success)
+            {
+                NotificationHost.ShowGlobal(string.IsNullOrWhiteSpace(pack.Message) ? "整合包准备失败" : pack.Message, ToastLevel.Error);
+                return false;
+            }
+            Log.Information("租赁服整合包: {Message}", pack.Message);
+
             var set = SettingManager.Instance.Get();
             var enabled = set?.Socks5Enabled ?? false;
             var req = new EntityJoinRentalGame

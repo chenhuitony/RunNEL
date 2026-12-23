@@ -159,6 +159,16 @@ namespace RunNEL.Component
             NotificationHost.ShowGlobal("正在准备游戏资源...", ToastLevel.Success);
             Log.Information("启动游戏: Server={Server}, Role={Role}", _serverId, roleId);
 
+            // 进服前先把服务器整合包拉下来解压，缺包会被服务端直接踢掉
+            var packProgress = new Progress<string>(s => NotificationHost.ShowGlobal(s, ToastLevel.Normal));
+            var pack = await ServerModPack.EnsureForAccountAsync(accId, _serverId, packProgress);
+            if (!pack.Success)
+            {
+                NotificationHost.ShowGlobal(string.IsNullOrWhiteSpace(pack.Message) ? "整合包准备失败" : pack.Message, ToastLevel.Error);
+                return false;
+            }
+            Log.Information("整合包: {Message}", pack.Message);
+
             var result = await Task.Run(async () => await new JoinGame().Execute(accId, _serverId, _serverName, roleId));
             if (result.Success)
             {

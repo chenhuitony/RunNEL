@@ -17,3 +17,9 @@ setting.json
 .vs
 germ
 heypixel
+
+# 私人令牌 / 凭据，永远不要提交
+*.token
+*.pat
+token.txt
+.git-credentials
