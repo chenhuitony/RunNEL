@@ -207,15 +207,26 @@ namespace RunNEL.Component
             var result = await Task.Run(async () => await new JoinRentalGame().Execute(req));
             if (result.Success)
             {
-                NotificationHost.ShowGlobal("启动成功", ToastLevel.Success);
-                var copyText = SettingManager.Instance.GetCopyIpText(result.Ip, result.Port);
-                if (copyText != null)
+                NotificationHost.ShowGlobal("正在启动游戏...", ToastLevel.Normal);
+                var launch = await GameLauncher.LaunchForAccountAsync(accId, _serverId, _serverName, roleId,
+                    result.Ip, result.Port, progress: packProgress);
+                if (launch.Success)
                 {
-                    var dp = new DataPackage();
-                    dp.SetText(copyText);
-                    Clipboard.SetContent(dp);
-                    Clipboard.Flush();
-                    NotificationHost.ShowGlobal("地址已复制", ToastLevel.Success);
+                    NotificationHost.ShowGlobal("游戏已启动", ToastLevel.Success);
+                }
+                else
+                {
+                    NotificationHost.ShowGlobal(launch.Message, ToastLevel.Error);
+                    Log.Warning("租赁服客户端启动失败，回退为手动连接: {Message}", launch.Message);
+                    var copyText = SettingManager.Instance.GetCopyIpText(result.Ip, result.Port);
+                    if (copyText != null)
+                    {
+                        var dp = new DataPackage();
+                        dp.SetText(copyText);
+                        Clipboard.SetContent(dp);
+                        Clipboard.Flush();
+                        NotificationHost.ShowGlobal("地址已复制，可手动启动官方客户端连接", ToastLevel.Normal);
+                    }
                 }
             }
             else

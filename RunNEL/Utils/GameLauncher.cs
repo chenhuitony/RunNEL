@@ -1,0 +1,924 @@
+/*
+<RunNEL>
+Copyright (C) <2025>  <RunNEL>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+*/
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+using Codexus.Cipher.Connection.Protocols;
+using Codexus.Cipher.Entities.WPFLauncher.Minecraft;
+using Codexus.Cipher.Entities.WPFLauncher.NetGame;
+using Codexus.Cipher.Entities.WPFLauncher.NetGame.Mods;
+using Codexus.Cipher.Entities.WPFLauncher.NetGame.Texture;
+using Codexus.Cipher.Skip32;
+using Codexus.Cipher.Utils;
+using Codexus.Cipher.Utils.Cipher;
+using Codexus.Development.SDK.Utils;
+using Codexus.Game.Launcher.Services.Java.RPC;
+using Codexus.Game.Launcher.Utils;
+using RunNEL.type;
+using Serilog;
+
+namespace RunNEL.Utils;
+
+/// <summary>
+/// 自带启动器：负责把网易客户端装好（基础包 + 版本包）并用 javaw 把游戏真正拉起来。
+/// SDK 的 LauncherService 全靠 EnumGameVersion 的名字拼目录，1.21.8 之后网易新增的版本
+/// 在枚举里不存在（Enum.GetName 返回 null），路径会拼成版本\\.json 这种空名字，必崩；
+/// 这里改为直接用接口返回的版本字符串 + 数值版本号，绕开枚举。
+/// </summary>
+public static class GameLauncher
+{
+    public sealed class Result
+    {
+        public bool Success { get; init; }
+        public string Message { get; init; } = string.Empty;
+        public int Pid { get; init; }
+    }
+
+    static readonly object Sync = new();
+    // 认证 socket / RPC 服务必须活到游戏退出，否则会被 GC 收掉；这里存成释放动作
+    static readonly List<Action> KeepAlive = new();
+    static Process? _game;
+
+    const string JdkMirrorRoot = "https://mirrors.tuna.tsinghua.edu.cn/Adoptium";
+
+    /// <summary>是否启用网易 authlib native 库（-Druntime_path）。默认关闭：库能加载但会被
+    /// WinLicense 反调试打掉（0xC0000005），排查时设 RUNNEL_NETEASE_AUTH=1 打开。</summary>
+    public static bool UseNeteaseNativeAuth =>
+        Environment.GetEnvironmentVariable("RUNNEL_NETEASE_AUTH") == "1";
+
+    public static string VersionDir(string versionName) =>
+        Path.Combine(PathUtil.GameBasePath, ".minecraft", "versions", versionName);
+
+    public static bool IsClientInstalled(string versionName)
+    {
+        var dir = VersionDir(versionName);
+        return File.Exists(Path.Combine(dir, versionName + ".json"))
+            && File.Exists(Path.Combine(dir, versionName + ".jar"));
+    }
+
+    /// <summary>
+    /// 确保指定版本的客户端已安装（版本包里有 .minecraft\libraries / assets / versions，一次解压就齐）。
+    /// </summary>
+    public static async Task<Result> EnsureClientAsync(string userId, string userToken, string versionName,
+        int versionCode, IProgress<string>? progress = null, CancellationToken ct = default)
+    {
+        try
+        {
+            PathUtil.EnsureDirectoriesExist();
+            if (IsClientInstalled(versionName))
+            {
+                // 客户端在，但网易版 loader（含 com.netease.mc.* 类）可能没装过，补一次
+                if (!IsCoreLoaderInstalled(versionName))
+                {
+                    var existInfo = await Task.Run(() => AppState.X19.GetMinecraftClientLibs(userId, userToken, (EnumGameVersion)(uint)versionCode), ct);
+                    if (existInfo?.Data != null) await TryInstallCoreLibsAsync(existInfo.Data, versionName, progress, ct);
+                }
+                RepairNatives(versionName, progress);
+                progress?.Report($"客户端 {versionName} 已就绪");
+                return new Result { Success = true, Message = "客户端已就绪" };
+            }
+
+            progress?.Report("正在获取客户端信息...");
+            var enumVersion = (EnumGameVersion)(uint)versionCode;
+            var info = await Task.Run(() => AppState.X19.GetMinecraftClientLibs(userId, userToken, enumVersion), ct);
+            if (info == null || info.Code != 0 || info.Data == null)
+            {
+                Log.Error("获取客户端信息失败: code={Code} msg={Msg}", info?.Code, info?.Message);
+                return new Result { Success = false, Message = $"获取客户端 {versionName} 信息失败：{info?.Message ?? "接口无返回"}" };
+            }
+
+            var data = info.Data;
+            var archive = Path.Combine(PathUtil.CachePath, versionName + ".7z");
+            var sizeMb = data.Size > 0 ? $"{data.Size / 1024d / 1024d:N1} MB" : "未知大小";
+            progress?.Report($"正在下载客户端 {versionName}（{sizeMb}）");
+            Log.Information("下载客户端 {Version} ({Size}) <- {Url}", versionName, sizeMb, data.Url);
+
+            await DownloadAsync(data.Url, archive, data.Size, "客户端", progress, ct);
+
+            if (!string.IsNullOrWhiteSpace(data.Md5))
+            {
+                var md5 = ComputeMd5(archive);
+                if (!string.Equals(md5, data.Md5, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDelete(archive);
+                    Log.Error("客户端包 MD5 不匹配: 期望 {Expect} 实际 {Actual}", data.Md5, md5);
+                    return new Result { Success = false, Message = "客户端包下载不完整（MD5 校验失败），请重试" };
+                }
+            }
+
+            progress?.Report("正在解压客户端...");
+            await CompressionUtil.Extract7ZAsync(archive, PathUtil.GameBasePath, null);
+            TryDelete(archive);
+            TryWrite(Path.Combine(PathUtil.GameBasePath, versionName + ".MD5"), data.Md5 ?? string.Empty);
+
+            if (!IsClientInstalled(versionName))
+            {
+                // 极少数版本的 json/jar 在核心库里，跟 SDK 一样再兜一次
+                await TryInstallCoreLibsAsync(data, versionName, progress, ct);
+            }
+
+            // 核心库里带网易改造过的 FancyModLoader（内含 com.netease.mc.* 全套类），
+            // 不装的话 netease_official 模组会 NoClassDefFoundError 把游戏带崩
+            if (!IsCoreLoaderInstalled(versionName))
+                await TryInstallCoreLibsAsync(data, versionName, progress, ct);
+
+            if (!IsClientInstalled(versionName))
+            {
+                Log.Error("客户端 {Version} 解压后仍缺少 versions\\{Version}\\{Version}.json/.jar", versionName, versionName);
+                return new Result { Success = false, Message = $"客户端 {versionName} 安装不完整，请重试" };
+            }
+
+            // 解压偶发把 natives 里的 dll 写成 0 字节（freetype.dll 坏掉就是黑屏）
+            RepairNatives(versionName, progress);
+
+            progress?.Report($"客户端 {versionName} 已就绪");
+            return new Result { Success = true, Message = "客户端已就绪" };
+        }
+        catch (OperationCanceledException)
+        {
+            return new Result { Success = false, Message = "已取消" };
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "安装客户端 {Version} 失败", versionName);
+            return new Result { Success = false, Message = "安装客户端失败：" + ex.Message };
+        }
+    }
+
+    /// <summary>客户端自带的 natives 目录里有 0 字节 dll 时（解压残缺），从 libraries 的 natives 包里重新解出来。</summary>
+    static void RepairNatives(string versionName, IProgress<string>? progress)
+    {
+        try
+        {
+            var nativeDir = Path.Combine(VersionDir(versionName), "natives-windows-x86_64");
+            if (!Directory.Exists(nativeDir)) return;
+            var broken = Directory.EnumerateFiles(nativeDir).Where(f => new FileInfo(f).Length == 0).Select(Path.GetFileName).ToList();
+            if (broken.Count == 0) return;
+            progress?.Report($"正在修复损坏的运行库（{string.Join(", ", broken)}）...");
+            Log.Warning("natives 目录存在 0 字节文件: {Files}", string.Join(", ", broken));
+
+            var libRoot = Path.Combine(PathUtil.GameBasePath, ".minecraft", "libraries");
+            var pending = new HashSet<string>(broken, StringComparer.OrdinalIgnoreCase);
+            foreach (var jar in Directory.EnumerateFiles(libRoot, "*.jar", SearchOption.AllDirectories))
+            {
+                if (pending.Count == 0) break;
+                if (!jar.Contains("natives", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    using var z = System.IO.Compression.ZipFile.OpenRead(jar);
+                    foreach (var entry in z.Entries)
+                    {
+                        var name = Path.GetFileName(entry.FullName);
+                        if (!pending.Contains(name)) continue;
+                        // 只要有 windows/x64 版本，就不要 32 位 / arm64 的
+                        if (entry.FullName.Contains("x86/") || entry.FullName.Contains("arm64", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (entry.Length == 0) continue;
+                        System.IO.Compression.ZipFileExtensions.ExtractToFile(entry, Path.Combine(nativeDir, name), true);
+                        pending.Remove(name);
+                        Log.Information("已从 {Jar} 修复 {Dll}", Path.GetFileName(jar), name);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex, "读取 {Jar} 失败", jar);
+                }
+            }
+            if (pending.Count > 0) Log.Error("以下运行库未能修复: {Files}", string.Join(", ", pending));
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "修复 natives 失败");
+        }
+    }
+
+    /// <summary>网易核心库里的 FancyModLoader 是否已经装好（用它里面的 com.netease.mc 类判断）。</summary>
+    static bool IsCoreLoaderInstalled(string versionName)
+    {
+        try
+        {
+            var loaderRoot = Path.Combine(PathUtil.GameBasePath, ".minecraft", "libraries", "net", "neoforged", "fancymodloader", "loader");
+            if (!Directory.Exists(loaderRoot)) return false;
+            foreach (var jar in Directory.EnumerateFiles(loaderRoot, "loader-*.jar", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    using var z = System.IO.Compression.ZipFile.OpenRead(jar);
+                    if (z.GetEntry("com/netease/mc/mod/network/message/reply/MessageReply.class") != null) return true;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    static async Task TryInstallCoreLibsAsync(EntityCoreLibResponse data, string versionName,
+        IProgress<string>? progress, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(data.CoreLibUrl)) return;
+        var libsDir = Path.Combine(PathUtil.CachePath, versionName + "_libs");
+        var archive = Path.Combine(PathUtil.CachePath, versionName + "_Lib.7z");
+        try
+        {
+            progress?.Report("正在下载客户端核心库...");
+            await DownloadAsync(data.CoreLibUrl, archive, data.CoreLibSize, "核心库", progress, ct);
+            if (!string.IsNullOrWhiteSpace(data.CoreLibMd5))
+            {
+                var md5 = ComputeMd5(archive);
+                if (!string.Equals(md5, data.CoreLibMd5, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDelete(archive);
+                    Log.Error("核心库 MD5 不匹配，跳过");
+                    return;
+                }
+            }
+            TryDeleteDirectory(libsDir);
+            Directory.CreateDirectory(libsDir);
+            await CompressionUtil.Extract7ZAsync(archive, libsDir, null);
+            TryDelete(archive);
+
+            var verDir = VersionDir(versionName);
+            Directory.CreateDirectory(verDir);
+            var mcDir = Path.Combine(PathUtil.GameBasePath, ".minecraft");
+            foreach (var file in Directory.EnumerateFiles(libsDir, "*", SearchOption.AllDirectories))
+            {
+                var name = Path.GetFileName(file);
+                if (name.Equals(versionName + ".json", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals(versionName + ".jar", StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Copy(file, Path.Combine(verDir, name), true);
+                    continue;
+                }
+                // 网易版 FancyModLoader：替换游戏 classpath 上的 loader-<ver>.jar
+                if (name.StartsWith("loader-", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+                {
+                    var ver = Path.GetFileNameWithoutExtension(name).Substring("loader-".Length);
+                    var target = Path.Combine(mcDir, "libraries", "net", "neoforged", "fancymodloader", "loader", ver, "loader-" + ver + ".jar");
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    File.Copy(file, target, true);
+                    Log.Information("已安装网易版 loader: {Target}", target);
+                    continue;
+                }
+                // 其余（modlauncher / launchwrapper / forge / MercuriusUpdater）按 SDK 的规则落位
+                if (name.StartsWith("modlauncher-", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+                {
+                    foreach (var sub in new[] { "9.1.0", "10.0.9", "10.2.1" })
+                    {
+                        if (!name.Contains(sub)) continue;
+                        var dir = sub == "10.2.1"
+                            ? Path.Combine(mcDir, "libraries", "net", "minecraftforge", "modlauncher", sub)
+                            : Path.Combine(mcDir, "libraries", "cpw", "mods", "modlauncher", sub);
+                        Directory.CreateDirectory(dir);
+                        File.Copy(file, Path.Combine(dir, name), true);
+                    }
+                }
+            }
+            TryDeleteDirectory(libsDir);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "安装核心库失败");
+        }
+    }
+
+    /// <summary>客户端 json 里声明的 Java 大版本（1.21.11 是 21，1.16~1.20 是 17，老版本是 8）。</summary>
+    public static int GetRequiredJavaMajor(string versionName)
+    {
+        try
+        {
+            var jsonPath = Path.Combine(VersionDir(versionName), versionName + ".json");
+            if (!File.Exists(jsonPath)) return 21;
+            var cfg = JsonNode.Parse(File.ReadAllText(jsonPath));
+            var major = cfg?["javaVersion"]?["majorVersion"]?.GetValue<int>();
+            return major is > 0 ? major!.Value : 21;
+        }
+        catch { return 21; }
+    }
+
+    static string JavaDir(int major) => Path.Combine(PathUtil.JavaPath, "jdk" + major);
+
+    public static bool IsJavaReady(int major) =>
+        File.Exists(Path.Combine(JavaDir(major), "bin", "javaw.exe"));
+
+    /// <summary>确保客户端需要的 Java 运行时就绪：优先复用系统已装的同大版本 JDK，否则从镜像下载。</summary>
+    public static async Task<Result> EnsureJavaAsync(string versionName, IProgress<string>? progress = null,
+        CancellationToken ct = default)
+    {
+        var major = GetRequiredJavaMajor(versionName);
+        try
+        {
+            PathUtil.EnsureDirectoriesExist();
+            if (IsJavaReady(major)) return new Result { Success = true, Message = "Java 已就绪" };
+
+            foreach (var candidate in FindSystemJdk(major))
+            {
+                try
+                {
+                    var target = JavaDir(major);
+                    if (Directory.Exists(target)) TryDeleteDirectory(target);
+                    CopyDirectory(candidate, target, skipMods: false);
+                    if (IsJavaReady(major))
+                    {
+                        progress?.Report($"已复用系统安装的 JDK {major}");
+                        Log.Information("复用系统 JDK{major}: {Path}", major, candidate);
+                        return new Result { Success = true, Message = "Java 已就绪" };
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex, "复制系统 JDK 失败: {Path}", candidate);
+                }
+            }
+
+            progress?.Report($"正在查询 Java {major} 下载地址...");
+            var url = await ResolveJdkUrlAsync(major, ct);
+            if (string.IsNullOrWhiteSpace(url))
+                return new Result { Success = false, Message = $"无法获取 Java {major} 的下载地址，请检查网络" };
+
+            Log.Information("JDK 下载地址: {Url}", url);
+            progress?.Report($"正在下载 Java {major} 运行时... URL={url}");
+            var zip = Path.Combine(PathUtil.JavaPath, "jdk" + major + ".zip");
+            await DownloadAsync(url, zip, 0, $"Java {major}", progress, ct);
+            progress?.Report($"正在解压 Java {major}...");
+            var tmp = Path.Combine(PathUtil.JavaPath, "jdk" + major + "_tmp");
+            TryDeleteDirectory(tmp);
+            Directory.CreateDirectory(tmp);
+            await CompressionUtil.Extract7ZAsync(zip, tmp, null);
+            TryDelete(zip);
+
+            var inner = Directory.EnumerateDirectories(tmp).FirstOrDefault();
+            var dest = JavaDir(major);
+            if (Directory.Exists(dest)) TryDeleteDirectory(dest);
+            if (inner != null && File.Exists(Path.Combine(inner, "bin", "javaw.exe")))
+                Directory.Move(inner, dest);
+            else
+                Directory.Move(tmp, dest);
+            TryDeleteDirectory(tmp);
+
+            if (!IsJavaReady(major))
+                return new Result { Success = false, Message = $"Java {major} 安装失败，请重试" };
+
+            progress?.Report($"Java {major} 已就绪");
+            return new Result { Success = true, Message = "Java 已就绪" };
+        }
+        catch (OperationCanceledException)
+        {
+            return new Result { Success = false, Message = "已取消" };
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "准备 Java 运行环境失败");
+            return new Result { Success = false, Message = "准备 Java 运行环境失败：" + ex };
+        }
+    }
+
+    /// <summary>从清华 Adoptium 镜像目录里取最新的 Windows x64 JDK 压缩包。</summary>
+    static async Task<string?> ResolveJdkUrlAsync(int major, CancellationToken ct)
+    {
+        using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        // 华为云 OpenJDK 镜像实测可直连（清华 Adoptium 的 zip 直链会 403）
+        const string hwRoot = "https://mirrors.huaweicloud.com/openjdk/";
+        try
+        {
+            var html = await http.GetStringAsync(hwRoot, ct);
+            var versions = System.Text.RegularExpressions.Regex.Matches(html, "href=\"(\\d+(?:\\.\\d+)*)/\"")
+                .Select(m => m.Groups[1].Value)
+                .Where(v => v == major.ToString() || v.StartsWith(major + ".", StringComparison.Ordinal))
+                .ToList();
+            Version Parse(string v)
+            {
+                var parts = v.Split('.').Select(x => int.TryParse(x, out var n) ? n : 0).ToList();
+                while (parts.Count < 4) parts.Add(0);
+                return new Version(parts[0], parts[1], parts[2], parts[3]);
+            }
+            var best = versions.OrderByDescending(Parse).FirstOrDefault();
+            if (best != null)
+            {
+                // 华为云对 HEAD 不友好（会 403），这里只做 Range GET 探测首字节
+                var url = $"{hwRoot}{best}/openjdk-{best}_windows-x64_bin.zip";
+                using var probe = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, url);
+                probe.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
+                var resp = await http.SendAsync(probe, ct);
+                if (resp.IsSuccessStatusCode) return url;
+                Log.Warning("华为云 JDK 地址不可用: {Url} ({Code})", url, (int)resp.StatusCode);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "查询华为云 JDK 镜像失败");
+        }
+
+        var dir = $"{JdkMirrorRoot}/{major}/jdk/x64/windows/";
+        try
+        {
+            var html = await http.GetStringAsync(dir, ct);
+            var match = System.Text.RegularExpressions.Regex.Match(html, "href=\"(OpenJDK" + major + "U-jdk_x64_windows_hotspot_[^\"]+\\.zip)\"");
+            if (match.Success) return dir + match.Groups[1].Value;
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "查询清华 JDK 镜像失败");
+        }
+        return null;
+    }
+
+
+    static IEnumerable<string> FindSystemJdk(int major)
+    {
+        var roots = new[]
+        {
+            @"C:\Program Files\Eclipse Adoptium",
+            @"C:\Program Files\Java",
+            @"C:\Program Files\Microsoft",
+            @"C:\Program Files\Zulu",
+            @"C:\Program Files\BellSoft"
+        };
+        foreach (var root in roots)
+        {
+            if (!Directory.Exists(root)) continue;
+            foreach (var dir in Directory.EnumerateDirectories(root))
+            {
+                var name = Path.GetFileName(dir);
+                if (!System.Text.RegularExpressions.Regex.IsMatch(name, "(^|[^0-9])" + major + "([^0-9]|$)")) continue;
+                if (File.Exists(Path.Combine(dir, "bin", "javaw.exe"))) yield return dir;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 启动客户端并连接到指定地址（通常传 RunNEL 本地拦截器的 127.0.0.1:端口）。
+    /// </summary>
+    public static async Task<Result> LaunchAsync(string userId, string userToken, string roleName,
+        string serverId, string versionName, int versionCode, string serverIp, int serverPort,
+        int maxMemory, IProgress<string>? progress = null, CancellationToken ct = default)
+    {
+        try
+        {
+            if (!IsClientInstalled(versionName))
+                return new Result { Success = false, Message = $"客户端 {versionName} 尚未安装" };
+            var javaMajor = GetRequiredJavaMajor(versionName);
+            if (!IsJavaReady(javaMajor))
+                return new Result { Success = false, Message = $"Java {javaMajor} 尚未安装" };
+
+            progress?.Report("正在准备游戏目录...");
+            var runtimeDir = Path.Combine(PathUtil.GamePath, "Runtime", serverId + "-" + roleName);
+            var runtimeMc = Path.Combine(runtimeDir, ".minecraft");
+            PrepareRuntime(serverId, runtimeDir, runtimeMc);
+
+            var mcDir = Path.Combine(PathUtil.GameBasePath, ".minecraft");
+            var verDir = VersionDir(versionName);
+            var jsonPath = Path.Combine(verDir, versionName + ".json");
+            var cfg = JsonNode.Parse(await File.ReadAllTextAsync(jsonPath, ct))!;
+
+            var jvmArgs = cfg["jvm_arguments"]?.GetValue<string>();
+            var gameArgs = cfg["parameter_arguments"]?.GetValue<string>();
+            var mainClass = cfg["mainClass"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(jvmArgs) || string.IsNullOrWhiteSpace(gameArgs) || string.IsNullOrWhiteSpace(mainClass))
+                return new Result { Success = false, Message = $"客户端 {versionName} 的启动配置不受支持（缺少 jvm_arguments/parameter_arguments）" };
+
+            int socketPort = NetworkUtil.GetAvailablePort(9876);
+            int rpcPort = NetworkUtil.GetAvailablePort(11413);
+            if (socketPort <= 0) socketPort = 9876;
+            if (rpcPort <= 0) rpcPort = 11413;
+
+            var skip32 = new Skip32Cipher("SaintSteve"u8.ToArray());
+            var uuid = skip32.GenerateRoleUuid(roleName, Convert.ToUInt32(userId));
+            var encToken = TokenUtil.GenerateEncryptToken(userToken);
+            var protocolVersion = AppState.X19.MPay.GameVersion;
+
+            var jvm = PrefixPaths(jvmArgs, mcDir)
+                .Replace("-Xmx2G", string.Empty)
+                .Trim();
+            var args = BuildGameArgs(gameArgs, mcDir, runtimeMc, roleName, uuid, versionName);
+            // 网易 mod 的 native 认证库靠 -Druntime_path 定位（Library.LoadLibrary 读这个属性），
+            // 客户端自带 json 里没有，缺了会 "LoadLibrary runtime_path not defined" → Invalid session
+            var nativesDir = Path.Combine(verDir, "natives-windows-x86_64");
+            var neteaseRuntime = Path.Combine(nativesDir, "runtime");
+            // 注意：1.21.11.json 的 jvm_arguments 尾部已经带了主类 net.neoforged.fml.startup.Client，
+            // 之后再追加的任何 -D 都会被 JVM 当成程序参数丢掉，所以 JVM 参数必须放在最前面。
+            var cmd = new StringBuilder()
+                .Append($"-DlauncherControlPort={socketPort} -DlauncherGameId={serverId} -DuserId={userId} -DToken={encToken} -DServer=RELEASE ")
+                .Append($"-Djava.library.path={nativesDir} ");
+            // 网易认证 native 库（WinLicense 保护）能加载、preInit 也成功，但随后 JVM 会被反调试
+            // 直接打掉（退出码 0xC0000005），暂不默认开启，留个开关方便继续排查。
+            if (UseNeteaseNativeAuth)
+                cmd.Append($"-Druntime_path={neteaseRuntime} ");
+            cmd.Append($"-Xmx{maxMemory}M -Xmn128M ")
+                .Append(jvm).Append(' ')
+                .Append(mainClass).Append(' ')
+                .Append(args)
+                .Append(" --userProperties ").Append(BuildUserProperties(userId, rpcPort, protocolVersion))
+                .Append(" --userPropertiesEx ").Append(BuildUserPropertiesEx(protocolVersion))
+                .Append(" --server ").Append(serverIp)
+                .Append(" --port ").Append(serverPort)
+                .ToString();
+
+            // 认证 socket：游戏里的网易 mod 靠它换登录态
+            var mods = LoadModsList(serverId);
+            var auth = new AuthLibProtocol(IPAddress.Loopback, socketPort, JsonSerializer.Serialize(mods), versionName, userToken);
+            auth.Start();
+            var skinDir = Path.Combine(PathUtil.CachePath, "Skins");
+            Directory.CreateDirectory(skinDir);
+            var rpc = new GameRpcService(rpcPort, serverIp, serverPort.ToString(), roleName, userId, userToken,
+                (EnumGameVersion)(uint)versionCode);
+            rpc.Connect(skinDir, AppState.X19.GetSkinListInGame, AppState.X19.GetNetGameComponentDownloadList);
+            lock (Sync)
+            {
+                KeepAlive.Add(() => auth.Dispose());
+                KeepAlive.Add(() => { try { rpc.CloseControlConnection(); } catch { } });
+            }
+
+            var javaExe = Path.Combine(JavaDir(javaMajor), "bin", "javaw.exe");
+            Log.Information("启动客户端: {Java} 版本={Version} 角色={Role} 服务器={Ip}:{Port} 工作目录={Work}",
+                javaExe, versionName, roleName, serverIp, serverPort, runtimeMc);
+            progress?.Report("正在启动游戏...");
+
+            var psi = new ProcessStartInfo(javaExe, cmd.ToString())
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = runtimeMc,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true
+            };
+            // 网易认证库是 WinLicense 保护的 dll，加载时只差一个同目录依赖 libenvsdk.dll（实测
+            // "Can't find dependent libraries"）。JVM 的 System.load 不搜 dll 所在目录，所以把依赖
+            // 单独放进一个空目录再塞进子进程 PATH —— 不能直接加 runtime 目录，那里面有改名成
+            // api-ms-win-*/ucrtbase 的壳文件，会让 JVM 加载到错版本直接 0xC0000005 崩掉。
+            if (UseNeteaseNativeAuth && Directory.Exists(neteaseRuntime))
+            {
+                var depDir = Path.Combine(PathUtil.CachePath, "NeteaseRuntimeDeps");
+                Directory.CreateDirectory(depDir);
+                foreach (var dep in new[] { "libenvsdk.dll" })
+                {
+                    var s = Path.Combine(neteaseRuntime, dep);
+                    var t = Path.Combine(depDir, dep);
+                    if (File.Exists(s) && (!File.Exists(t) || new FileInfo(t).Length != new FileInfo(s).Length))
+                        File.Copy(s, t, true);
+                }
+                var oldPath = psi.Environment.TryGetValue("PATH", out var v) ? v : Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+                psi.Environment["PATH"] = depDir + ";" + oldPath;
+            }
+            var process = Process.Start(psi);
+            if (process == null)
+                return new Result { Success = false, Message = "游戏进程启动失败" };
+
+            process.EnableRaisingEvents = true;
+            process.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) Log.Debug("[游戏] {Line}", e.Data); };
+            process.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) Log.Warning("[游戏错误] {Line}", e.Data); };
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            process.Exited += (_, _) =>
+            {
+                Log.Information("游戏进程已退出: pid={Pid}, code={Code}", process.Id, SafeExitCode(process));
+                lock (Sync)
+                {
+                    foreach (var d in KeepAlive) { try { d(); } catch { } }
+                    KeepAlive.Clear();
+                }
+            };
+            _game = process;
+
+            // 等两秒：java 参数写错会立刻退出，这里能第一时间报出来
+            await Task.Delay(2500, ct);
+            if (process.HasExited)
+            {
+                Log.Error("游戏进程立即退出，退出码 {Code}", SafeExitCode(process));
+                lock (Sync)
+                {
+                    foreach (var d in KeepAlive) { try { d(); } catch { } }
+                    KeepAlive.Clear();
+                }
+                return new Result { Success = false, Message = $"游戏启动后立即退出（退出码 {SafeExitCode(process)}），详情见日志" };
+            }
+
+            Log.Information("游戏已启动: pid={Pid}", process.Id);
+            return new Result { Success = true, Message = "游戏已启动", Pid = process.Id };
+        }
+        catch (OperationCanceledException)
+        {
+            return new Result { Success = false, Message = "已取消" };
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "启动游戏失败");
+            return new Result { Success = false, Message = "启动游戏失败：" + ex.Message };
+        }
+    }
+
+    /// <summary>
+    /// UI 直接用的一步到位入口：按账号/服务器自己查出游戏版本 → 装客户端和 Java → 启动游戏并连到给定地址。
+    /// </summary>
+    public static async Task<Result> LaunchForAccountAsync(string accountId, string serverId, string serverName,
+        string roleName, string serverIp, int serverPort, int maxMemory = 4096,
+        IProgress<string>? progress = null, CancellationToken ct = default)
+    {
+        try
+        {
+            var user = RunNEL.Manager.UserManager.Instance.GetAvailableUser(accountId);
+            if (user == null) return new Result { Success = false, Message = "账号未激活，请先到「账号」页激活" };
+
+            progress?.Report("正在获取服务器版本...");
+            var detail = await Task.Run(() => AppState.X19.QueryNetGameDetailById(user.UserId, user.AccessToken, serverId), ct);
+            var version = detail?.Data?.McVersionList?.FirstOrDefault()?.Name;
+            if (string.IsNullOrWhiteSpace(version))
+                return new Result { Success = false, Message = "服务器未返回游戏版本，无法启动客户端" };
+
+            int versionCode;
+            if (!RunNEL.Core.Utils.Md5Mapping.TryGetVersionCode(version, out versionCode))
+            {
+                var gv = GameVersionUtil.GetEnumFromGameVersion(version);
+                if (gv == EnumGameVersion.NONE)
+                    return new Result { Success = false, Message = $"暂不支持服务器版本 {version}" };
+                versionCode = (int)(uint)gv;
+            }
+
+            var client = await EnsureClientAsync(user.UserId, user.AccessToken, version, versionCode, progress, ct);
+            if (!client.Success) return client;
+
+            var java = await EnsureJavaAsync(version, progress, ct);
+            if (!java.Success) return java;
+
+            return await LaunchAsync(user.UserId, user.AccessToken, roleName, serverId, version, versionCode,
+                serverIp, serverPort, maxMemory, progress, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return new Result { Success = false, Message = "已取消" };
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "启动游戏流程失败");
+            return new Result { Success = false, Message = "启动游戏失败：" + ex.Message };
+        }
+    }
+
+    public static bool HasRunningGame()
+    {
+        var p = _game;
+        try { return p != null && !p.HasExited; } catch { return false; }
+    }
+
+    public static void KillGame()
+    {
+        var p = _game;
+        try { if (p != null && !p.HasExited) p.Kill(true); } catch { }
+    }
+
+    static int SafeExitCode(Process p)
+    {
+        try { return p.ExitCode; } catch { return -1; }
+    }
+
+    static void PrepareRuntime(string serverId, string runtimeDir, string runtimeMc)
+    {
+        Directory.CreateDirectory(runtimeMc);
+        var modsDir = Path.Combine(runtimeMc, "mods");
+        var packMc = Path.Combine(PathUtil.CachePath, "Game", serverId, ".minecraft");
+        if (Directory.Exists(packMc))
+        {
+            TryDeleteDirectory(modsDir);
+            Directory.CreateDirectory(modsDir);
+            CopyDirectory(packMc, runtimeMc, skipMods: false);
+        }
+        Directory.CreateDirectory(modsDir);
+        var coreMods = Path.Combine(PathUtil.GameModsPath, serverId);
+        if (Directory.Exists(coreMods)) CopyDirectory(coreMods, modsDir, skipMods: false);
+        // 调试开关：RUNNEL_EXCLUDE_MODS="4681...,4692..." 按文件名前缀排除模组
+        var excludeMods = Environment.GetEnvironmentVariable("RUNNEL_EXCLUDE_MODS");
+        if (!string.IsNullOrWhiteSpace(excludeMods))
+        {
+            foreach (var pre in excludeMods.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                foreach (var f in Directory.EnumerateFiles(modsDir, pre + "*.jar"))
+                {
+                    try { File.Delete(f); Log.Warning("按 RUNNEL_EXCLUDE_MODS 排除模组 {Name}", Path.GetFileName(f)); } catch { }
+                }
+            }
+        }
+        var customMods = PathUtil.CustomModsPath;
+        if (Directory.Exists(customMods))
+        {
+            foreach (var f in Directory.EnumerateFiles(customMods, "*.jar"))
+            {
+                try { File.Copy(f, Path.Combine(modsDir, Path.GetFileName(f)), true); } catch { }
+            }
+        }
+    }
+
+    static EntityModsList LoadModsList(string serverId)
+    {
+        var list = new EntityModsList();
+        var json = Path.Combine(PathUtil.CachePath, "Game", serverId, serverId + ".json");
+        if (!File.Exists(json)) return list;
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<EntityModsList>(File.ReadAllText(json));
+            if (parsed?.Mods != null) return parsed;
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "读取整合包清单失败");
+        }
+        return list;
+    }
+
+    /// <summary>把 jvm 参数里的相对路径（-cp/-p 列表、natives、log4j 配置等）补成 .minecraft 下的绝对路径。</summary>
+    static string PrefixPaths(string jvmArgs, string mcDir)
+    {
+        string Abs(string p) => Path.IsPathRooted(p) ? p : Path.Combine(mcDir, p);
+
+        var parts = jvmArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
+        for (int i = 0; i < parts.Count; i++)
+        {
+            var cur = parts[i];
+            if ((cur == "-cp" || cur == "-p") && i + 1 < parts.Count)
+            {
+                var items = parts[i + 1].Split(';', StringSplitOptions.RemoveEmptyEntries).Select(Abs);
+                parts[i + 1] = string.Join(";", items);
+                continue;
+            }
+            if (cur.StartsWith("-D", StringComparison.Ordinal))
+            {
+                var eq = cur.IndexOf('=');
+                if (eq > 0)
+                {
+                    var key = cur[..eq];
+                    var value = cur[(eq + 1)..];
+                    if (key is "-Djava.library.path" or "-Djna.tmpdir" or "-Dorg.lwjgl.system.SharedLibraryExtractPath"
+                        or "-Dio.netty.native.workdir" or "-Dlog4j.configurationFile" or "-Dminecraft.client.jar"
+                        or "-DlibraryDirectory")
+                    {
+                        parts[i] = key + "=" + Abs(value);
+                    }
+                }
+            }
+        }
+        return string.Join(" ", parts);
+    }
+
+    static string BuildGameArgs(string gameArgs, string mcDir, string runtimeMc, string roleName, string uuid, string versionName)
+    {
+        var assets = Path.Combine(mcDir, "assets");
+        return gameArgs
+            .Replace("--gameDir .", $"--gameDir \"{runtimeMc}\"")
+            .Replace("--assetsDir assets", $"--assetsDir \"{assets}\"")
+            .Replace("${auth_player_name}", roleName)
+            .Replace("${auth_uuid}", uuid)
+            .Replace("${auth_access_token}", "0")
+            .Replace("${clientid}", string.Empty)
+            .Replace("${auth_xuid}", string.Empty)
+            .Replace("${version_name}", versionName);
+    }
+
+    static string BuildUserProperties(string userId, int rpcPort, string protocolVersion)
+    {
+        var filterKey = RandomUtil.GetRandomString(32, "abcdefghijklmnopqrstuvwxyz");
+        var body = $"\\\"uid\\\":[{userId},0],\\\"gameid\\\":[{0},0],\\\"launcherport\\\":[{rpcPort},0]," +
+                   $"\\\"filterkey\\\":[\\\"{filterKey}\\\",\\\"0\\\"],\\\"filterpath\\\":[\\\"\\\",\\\"0\\\"]," +
+                   $"\\\"timedelta\\\":[0,0],\\\"launchversion\\\":[\\\"{protocolVersion}\\\",\\\"0\\\"]";
+        return "\"{" + body + "}\"";
+    }
+
+    static string BuildUserPropertiesEx(string protocolVersion)
+    {
+        var ex = new EntityUserPropertiesEx
+        {
+            // 客户端用 GameType==2(NetGame) 判断“这是网易账号”，否则会走官方 Mojang 认证并失败
+            GameType = (int)EnumGType.NetGame,
+            Channel = "netease",
+            TimeDelta = 0,
+            IsFilter = true,
+            LauncherVersion = protocolVersion
+        };
+        return JsonSerializer.Serialize(ex);
+    }
+
+    static async Task DownloadAsync(string url, string dest, long totalBytes, string label,
+        IProgress<string>? progress, CancellationToken ct)
+    {
+        var tmp = dest + ".part";
+        TryDelete(tmp);
+        using (var http = new System.Net.Http.HttpClient { Timeout = Timeout.InfiniteTimeSpan })
+        {
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RunNEL/1.0");
+            using var resp = await http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                var body = string.Empty;
+                try { body = await resp.Content.ReadAsStringAsync(ct); if (body.Length > 200) body = body[..200]; } catch { }
+                Log.Error("下载失败 {Url} => {Code}, body={Body}", url, (int)resp.StatusCode, body);
+                throw new InvalidOperationException($"下载{label}失败：HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
+            }
+            var total = totalBytes > 0 ? totalBytes : (resp.Content.Headers.ContentLength ?? 0);
+            await using (var src = await resp.Content.ReadAsStreamAsync(ct))
+            await using (var dst = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+            {
+                var buffer = new byte[81920];
+                long done = 0;
+                int read;
+                var last = -20;
+                while ((read = await src.ReadAsync(buffer, ct)) > 0)
+                {
+                    await dst.WriteAsync(buffer.AsMemory(0, read), ct);
+                    done += read;
+                    if (total > 0)
+                    {
+                        var p = (int)(done * 100 / total);
+                        if (p - last >= 10 || p >= 100)
+                        {
+                            last = p;
+                            progress?.Report($"正在下载{label} {p}%");
+                        }
+                    }
+                }
+                await dst.FlushAsync(ct);
+            }
+        }
+        TryDelete(dest);
+        File.Move(tmp, dest);
+    }
+
+    static string ComputeMd5(string path)
+    {
+        using var fs = File.OpenRead(path);
+        return Convert.ToHexString(System.Security.Cryptography.MD5.HashData(fs));
+    }
+
+    static void TryWrite(string path, string content)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, content);
+        }
+        catch (Exception ex) { Log.Warning(ex, "写文件失败 {Path}", path); }
+    }
+
+    static void TryDelete(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
+    }
+
+    static void TryDeleteDirectory(string path)
+    {
+        try { if (Directory.Exists(path)) Directory.Delete(path, true); } catch (Exception ex) { Log.Warning(ex, "删除目录失败 {Path}", path); }
+    }
+
+    static void CopyDirectory(string source, string dest, bool skipMods)
+    {
+        Directory.CreateDirectory(dest);
+        foreach (var dir in Directory.EnumerateDirectories(source, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(source, dir);
+            if (skipMods && rel.Split(Path.DirectorySeparatorChar).Contains("mods")) continue;
+            Directory.CreateDirectory(Path.Combine(dest, rel));
+        }
+        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(source, file);
+            if (skipMods && rel.Split(Path.DirectorySeparatorChar).Contains("mods")) continue;
+            var target = Path.Combine(dest, rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target, true);
+        }
+    }
+    /// <summary>诊断用：把 JDK 解析过程的结果文本吐出来。</summary>
+    public static async Task<string> DiagnoseJdkAsync(int major)
+    {
+        var sb = new System.Text.StringBuilder();
+        using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        try
+        {
+            var html = await http.GetStringAsync("https://mirrors.huaweicloud.com/openjdk/");
+            var vers = System.Text.RegularExpressions.Regex.Matches(html, "href=\"(\\d+(?:\\.\\d+)*)/\"")
+                .Select(m => m.Groups[1].Value).Where(v => v == major.ToString() || v.StartsWith(major + ".", StringComparison.Ordinal)).ToList();
+            sb.AppendLine("华为云版本: " + string.Join(",", vers));
+            foreach (var v in vers)
+            {
+                var u = $"https://mirrors.huaweicloud.com/openjdk/{v}/openjdk-{v}_windows-x64_bin.zip";
+                using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, u);
+                req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
+                try { var r = await http.SendAsync(req); sb.AppendLine($"  probe {v} => {(int)r.StatusCode}"); }
+                catch (Exception ex) { sb.AppendLine($"  probe {v} => 异常 {ex.Message}"); }
+            }
+        }
+        catch (Exception ex) { sb.AppendLine("华为云根目录异常: " + ex.Message); }
+        return sb.ToString();
+    }
+}

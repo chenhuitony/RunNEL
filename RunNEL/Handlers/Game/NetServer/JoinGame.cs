@@ -8,6 +8,10 @@ the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
 */
 using System;
+using System.Collections.Generic;
+using DotNetty.Transport.Channels;
+using DotNetty.Common.Utilities;
+using Codexus.Development.SDK.Utils;
 using System.Linq;
 using RunNEL.type;
 using RunNEL.Manager;
@@ -87,6 +91,8 @@ public class JoinGame
     public async Task<bool> StartAsync(string serverId, string serverName, string roleId)
     {
         _failMessage = null;
+        // 直接调用 StartAsync（不经 Execute）时 _request 为空，后面写 Socks5 会 NRE
+        _request ??= BuildRequest(serverId, serverName, roleId);
         var available = UserManager.Instance.GetLastAvailableUser();
         if (available == null) { _failMessage = "请先登录账号"; return false; }
 
@@ -174,8 +180,21 @@ public class JoinGame
         SemaphoreSlim authorizedSignal = new SemaphoreSlim(0);
         var pair = Md5Mapping.GetMd5FromGameVersion(version.Name);
 
+        // 1.21.5+ 的协议号 SDK 枚举里没有，登录阶段的包必须在拦截器启动前注册好，
+        // 否则加密请求落到「原样转发」，网易消息认证不会发生，客户端会 Timed out。
+        try
+        {
+            Codexus.Development.SDK.Manager.PacketManager.Instance.RegisterPacketFromAssembly(typeof(JoinGame).Assembly);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "注册 1.21.11 协议包失败");
+        }
+
         _lastIp = serverIp;
         _lastPort = serverPort;
+        // 消息认证要用 AppState.Services；正常走 UI 时 App 启动已经建好，命令行/测试宿主可能没有
+        RunNEL.Utils.Bootstrap.EnsureServices();
         // 请求里可能没带 Socks5（旧调用方），统一兜一个空对象，避免后面 NRE
         var socksCfg = _request?.Socks5 ?? new EntitySocks5();
         _request!.Socks5 = socksCfg;
@@ -234,7 +253,8 @@ public class JoinGame
                 }
                 catch (Exception e)
                 {
-                    Log.Error(e, "认证过程中发生异常");
+                    // 日志 sink 只渲染模板，异常对象本身不会进文件，把关键信息拼进消息里
+                    Log.Error(e, "认证过程中发生异常: {Type}: {Msg}", e.GetType().Name, e.Message);
                 }
                 finally
                 {
@@ -247,8 +267,52 @@ public class JoinGame
         });
         InterConn.GameStart(available.UserId, available.AccessToken, _request.GameId).GetAwaiter().GetResult();
         GameManager.Instance.AddInterceptor(interceptor);
-        _lastIp = interceptor.LocalAddress;
-        _lastPort = interceptor.LocalPort;
+        AttachDiagnostics(interceptor);
+        // 客户端直连真实服务端：网易客户端的 native 认证（Hello/JoinServer）必须由客户端自己走完，
+        // 走本地拦截器中继时服务端只会回 EncryptionRequest，hash 校验对不上 → authservers_down。
+        Log.Information("拦截器中继就绪 {Local}:{Port}，但客户端将直连 {Ip}:{SrvPort}", interceptor.LocalAddress, interceptor.LocalPort, serverIp, serverPort);
+        _lastIp = serverIp;
+        _lastPort = serverPort;
         return true;
     }
+
+    /// <summary>给拦截器通道挂抓包器，排查服务端到底回了什么（只在 Debug 日志级别下有意义）。</summary>
+    static void AttachDiagnostics(Interceptor interceptor)
+    {
+        Task.Run(async () =>
+        {
+            var tagged = new HashSet<IChannelId>();
+            var taggedServer = new HashSet<IChannelId>();
+            for (var i = 0; i < 3600; i++)
+            {
+                await Task.Delay(500);
+                try
+                {
+                    foreach (var (_, channel) in interceptor.ActiveChannels)
+                    {
+                        if (tagged.Add(channel.Id))
+                        {
+                            channel.Pipeline.AddFirst("runnel-tap", new NetTap("client"));
+                            Log.Information("已挂客户端抓包器 {Id}", channel.Id);
+                        }
+
+                        var connection = channel.GetAttribute<Codexus.Development.SDK.Connection.GameConnection>(ChannelAttribute.Connection).Get();
+                        var serverChannel = connection?.ServerChannel;
+                        if (serverChannel != null && taggedServer.Add(serverChannel.Id))
+                        {
+                            serverChannel.Pipeline.AddFirst("runnel-tap", new NetTap("server"));
+                            Log.Information("已挂服务端抓包器 {Id}", serverChannel.Id);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex, "挂抓包器失败");
+                }
+            }
+        });
+    }
 }
+
+
+
