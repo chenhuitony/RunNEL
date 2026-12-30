@@ -469,19 +469,36 @@ public static class GameLauncher
     {
         try
         {
-            if (!IsClientInstalled(versionName))
+            // 诊断开关：RUNNEL_OFFICIAL_DIR 指向一份官方客户端目录时，直接把它当成 base + gameDir 使用，
+            // 用来区分「我们的文件布局/路径」与「启动参数、父进程」这两类差异。
+            var officialDir = Environment.GetEnvironmentVariable("RUNNEL_OFFICIAL_DIR");
+            bool useOfficial = !string.IsNullOrWhiteSpace(officialDir) && Directory.Exists(officialDir);
+
+            if (!useOfficial && !IsClientInstalled(versionName))
                 return new Result { Success = false, Message = $"客户端 {versionName} 尚未安装" };
-            var javaMajor = GetRequiredJavaMajor(versionName);
+            var javaMajor = useOfficial ? 21 : GetRequiredJavaMajor(versionName);
             if (!IsJavaReady(javaMajor))
                 return new Result { Success = false, Message = $"Java {javaMajor} 尚未安装" };
 
             progress?.Report("正在准备游戏目录...");
-            var runtimeDir = Path.Combine(PathUtil.GamePath, "Runtime", serverId + "-" + roleName);
-            var runtimeMc = Path.Combine(runtimeDir, ".minecraft");
-            PrepareRuntime(serverId, runtimeDir, runtimeMc);
+            string runtimeDir, runtimeMc, mcDir, verDir;
+            if (useOfficial)
+            {
+                mcDir = officialDir!;
+                runtimeDir = officialDir!;
+                runtimeMc = officialDir!;
+                verDir = Path.Combine(officialDir!, "versions", versionName);
+                Log.Warning("诊断: 以官方客户端目录作为 base+gameDir 启动: {Dir}", officialDir);
+            }
+            else
+            {
+                runtimeDir = Path.Combine(PathUtil.GamePath, "Runtime", serverId + "-" + roleName);
+                runtimeMc = Path.Combine(runtimeDir, ".minecraft");
+                PrepareRuntime(serverId, runtimeDir, runtimeMc);
 
-            var mcDir = Path.Combine(PathUtil.GameBasePath, ".minecraft");
-            var verDir = VersionDir(versionName);
+                mcDir = Path.Combine(PathUtil.GameBasePath, ".minecraft");
+                verDir = VersionDir(versionName);
+            }
             var jsonPath = Path.Combine(verDir, versionName + ".json");
             var cfg = JsonNode.Parse(await File.ReadAllTextAsync(jsonPath, ct))!;
 
@@ -495,6 +512,10 @@ public static class GameLauncher
             int rpcPort = NetworkUtil.GetAvailablePort(11413);
             if (socketPort <= 0) socketPort = 9876;
             if (rpcPort <= 0) rpcPort = 11413;
+            // 诊断开关：分别关掉 launcher RPC 端口与认证 socket，用来看 0xC0000005 是谁引起的
+            if (Environment.GetEnvironmentVariable("RUNNEL_RPC_OFF") == "1") rpcPort = 1;
+            bool authOff = Environment.GetEnvironmentVariable("RUNNEL_AUTH_OFF") == "1";
+            bool rpcOff = Environment.GetEnvironmentVariable("RUNNEL_RPC_OFF") == "1";
 
             var skip32 = new Skip32Cipher("SaintSteve"u8.ToArray());
             var uuid = skip32.GenerateRoleUuid(roleName, Convert.ToUInt32(userId));
@@ -518,6 +539,14 @@ public static class GameLauncher
             // 直接打掉（退出码 0xC0000005），暂不默认开启，留个开关方便继续排查。
             if (UseNeteaseNativeAuth)
                 cmd.Append($"-Druntime_path={neteaseRuntime} ");
+            // 诊断开关：关掉 FML 的早期加载窗口（fmlearlywindow）。开了网易 native 后进程正好死在
+            // 这个阶段（"Loading ImmediateWindowProvider fmlearlywindow" 之后约 0.8s）。
+            if (Environment.GetEnvironmentVariable("RUNNEL_NO_EARLYWIN") == "1")
+                cmd.Append("-Dfml.earlyprogresswindow=false ");
+            // 诊断开关：追加任意 JVM 参数（例如 -XX:ErrorFile=... 用来确认进程是被 AV 打掉还是被 TerminateProcess）
+            var jvmExtra = Environment.GetEnvironmentVariable("RUNNEL_JVM_EXTRA");
+            if (!string.IsNullOrWhiteSpace(jvmExtra))
+                cmd.Append(jvmExtra).Append(' ');
             cmd.Append($"-Xmx{maxMemory}M -Xmn128M ")
                 .Append(jvm).Append(' ')
                 .Append(mainClass).Append(' ')
@@ -531,16 +560,22 @@ public static class GameLauncher
             // 认证 socket：游戏里的网易 mod 靠它换登录态
             var mods = LoadModsList(serverId);
             var auth = new AuthLibProtocol(IPAddress.Loopback, socketPort, JsonSerializer.Serialize(mods), versionName, userToken);
-            auth.Start();
+            if (!authOff) auth.Start();
+            else Log.Warning("诊断: 已跳过 AuthLibProtocol 监听");
             var skinDir = Path.Combine(PathUtil.CachePath, "Skins");
             Directory.CreateDirectory(skinDir);
-            var rpc = new GameRpcService(rpcPort, serverIp, serverPort.ToString(), roleName, userId, userToken,
-                (EnumGameVersion)(uint)versionCode);
-            rpc.Connect(skinDir, AppState.X19.GetSkinListInGame, AppState.X19.GetNetGameComponentDownloadList);
+            GameRpcService? rpc = null;
+            if (!rpcOff)
+            {
+                rpc = new GameRpcService(rpcPort, serverIp, serverPort.ToString(), roleName, userId, userToken,
+                    (EnumGameVersion)(uint)versionCode);
+                rpc.Connect(skinDir, AppState.X19.GetSkinListInGame, AppState.X19.GetNetGameComponentDownloadList);
+            }
+            else Log.Warning("诊断: 已跳过 GameRpcService");
             lock (Sync)
             {
                 KeepAlive.Add(() => auth.Dispose());
-                KeepAlive.Add(() => { try { rpc.CloseControlConnection(); } catch { } });
+                if (rpc != null) KeepAlive.Add(() => { try { rpc.CloseControlConnection(); } catch { } });
             }
 
             var javaExe = Path.Combine(JavaDir(javaMajor), "bin", "javaw.exe");
@@ -574,9 +609,30 @@ public static class GameLauncher
                 var oldPath = psi.Environment.TryGetValue("PATH", out var v) ? v : Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
                 psi.Environment["PATH"] = depDir + ";" + oldPath;
             }
+            // 调试钩子：RUNNEL_DBGHOST_DLL 指向 dbghost.dll 时，游戏仍按正常方式启动，
+            // 随后让 dbghost 以调试器身份 attach 上去，抓 0xC0000005 到底是异常还是 ExitProcess。
+            var dbghostDll = Environment.GetEnvironmentVariable("RUNNEL_DBGHOST_DLL");
+
             var process = Process.Start(psi);
             if (process == null)
                 return new Result { Success = false, Message = "游戏进程启动失败" };
+
+            if (!string.IsNullOrWhiteSpace(dbghostDll) && File.Exists(dbghostDll))
+            {
+                try
+                {
+                    var dbgLog = Path.Combine(PathUtil.CachePath, "dbghost.log");
+                    Log.Information("附加调试宿主: {Dbg} pid={Pid} 日志={Log}", dbghostDll, process.Id, dbgLog);
+                    Process.Start(new ProcessStartInfo(
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", "dotnet.exe"),
+                        $"\"{dbghostDll}\" --pid {process.Id} --log \"{dbgLog}\" --hook-exit 1")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    });
+                }
+                catch (Exception ex) { Log.Warning("启动调试宿主失败: {Msg}", ex.Message); }
+            }
 
             process.EnableRaisingEvents = true;
             process.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) Log.Debug("[游戏] {Line}", e.Data); };
