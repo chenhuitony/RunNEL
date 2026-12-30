@@ -315,6 +315,152 @@ public static class GameLauncher
     public static bool IsJavaReady(int major) =>
         File.Exists(Path.Combine(JavaDir(major), "bin", "javaw.exe"));
 
+    /// <summary>一个整合包一个 JVM 目录，里面只放一条 java.txt 记录这个包绑定的 javaw.exe。</summary>
+    static string VersionJavaDir(string versionName)
+    {
+        var safe = new string(versionName.Select(ch =>
+            Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch).ToArray());
+        return Path.Combine(PathUtil.JavaPath, "v_" + safe);
+    }
+
+    static string VersionJavaNote(string versionName) => Path.Combine(VersionJavaDir(versionName), "java.txt");
+
+    static string? ReadJavaNote(string versionName)
+    {
+        try
+        {
+            var note = VersionJavaNote(versionName);
+            if (!File.Exists(note)) return null;
+            var exe = File.ReadAllText(note).Trim();
+            return exe.Length > 0 && File.Exists(exe) ? exe : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>把这版整合包绑定到某个 javaw.exe，之后这个包就一直用它。</summary>
+    static void BindJava(string versionName, string javaExe)
+    {
+        try
+        {
+            Directory.CreateDirectory(VersionJavaDir(versionName));
+            File.WriteAllText(VersionJavaNote(versionName), javaExe);
+        }
+        catch (Exception ex) { Log.Warning(ex, "记录整合包 Java 绑定失败"); }
+    }
+
+    /// <summary>
+    /// 官方启动器给客户端配的 Java。官方把结论写在 %LOCALAPPDATA%\Netease\MCLauncher\dump\*\metadata.log
+    /// 的 java_path 字段（实测 1.21.11 → D:\MCLDownload\ext\jre-v64-220420\jdk22\bin\javaw.exe），
+    /// JRE 本体放在 &lt;客户端根&gt;\ext\jre-*\jdkNN 下。官方那一版带着配套的加固认证库，
+    /// 标准 OpenJDK 21 即使把 libenvsdk/libcrypto 全补齐也过不了自检（实测 7 秒 0xC0000005），
+    /// 所以只要官方配置过，就照抄官方那一版，不要自己换。
+    /// </summary>
+    public static string? FindOfficialJavaExe()
+    {
+        var forced = Environment.GetEnvironmentVariable("RUNNEL_OFFICIAL_JAVA");
+        if (!string.IsNullOrWhiteSpace(forced))
+        {
+            var exe = forced.EndsWith("javaw.exe", StringComparison.OrdinalIgnoreCase)
+                ? forced
+                : Path.Combine(forced, "bin", "javaw.exe");
+            if (File.Exists(exe)) return exe;
+        }
+
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        foreach (var root in new[]
+                 {
+                     Path.Combine(localAppData, "Netease", "MCLauncher", "dump"),
+                     Path.Combine(localAppData, "netease", "MCLauncher", "dump")
+                 })
+        {
+            if (!Directory.Exists(root)) continue;
+            IEnumerable<string> metas;
+            try { metas = Directory.EnumerateFiles(root, "metadata.log", SearchOption.AllDirectories); }
+            catch { continue; }
+            foreach (var meta in metas.OrderByDescending(f => { try { return File.GetLastWriteTimeUtc(f); } catch { return DateTime.MinValue; } }))
+            {
+                try
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(
+                        File.ReadAllText(meta), "\"java_path\"\\s*:\\s*\"([^\"]+)\"");
+                    if (!m.Success) continue;
+                    var exe = m.Groups[1].Value.Replace("\\\\", "\\");
+                    if (File.Exists(exe)) return exe;
+                }
+                catch { }
+            }
+        }
+
+        // metadata.log 没有（官方启动器没跑过）时，退而在常见客户端根下按目录布局找同款 JRE：
+        // <根>\ext\jre-*\jdkNN\bin\javaw.exe，取 major 不低于所需值的最高一版。
+        return FindJavaInOfficialExt(21);
+    }
+
+    /// <summary>在 &lt;根&gt;\ext\jre-*\jdkNN 里找不低于 major 的 JRE（官方布局）。</summary>
+    static string? FindJavaInOfficialExt(int major)
+    {
+        var roots = new List<string>();
+        var envRoot = Environment.GetEnvironmentVariable("MCLDownload");
+        if (!string.IsNullOrWhiteSpace(envRoot)) roots.Add(envRoot);
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            try
+            {
+                if (drive.DriveType is not (DriveType.Fixed or DriveType.Removable)) continue;
+                roots.Add(Path.Combine(drive.RootDirectory.FullName, "MCLDownload"));
+            }
+            catch { }
+        }
+
+        string? best = null;
+        var bestMajor = int.MaxValue;
+        foreach (var root in roots)
+        {
+            var ext = Path.Combine(root, "ext");
+            if (!Directory.Exists(ext)) continue;
+            IEnumerable<string> jreDirs;
+            try { jreDirs = Directory.EnumerateDirectories(ext, "jre-*"); }
+            catch { continue; }
+            foreach (var jre in jreDirs)
+            {
+                IEnumerable<string> jdkDirs;
+                try { jdkDirs = Directory.EnumerateDirectories(jre, "jdk*"); }
+                catch { continue; }
+                foreach (var jdk in jdkDirs)
+                {
+                    var name = Path.GetFileName(jdk);
+                    if (!int.TryParse(name.AsSpan(3), out var n)) continue;
+                    var exe = Path.Combine(jdk, "bin", "javaw.exe");
+                    if (!File.Exists(exe)) continue;
+                    if (n >= major && (best == null || n < bestMajor || (n == bestMajor && jre.CompareTo(best) > 0)))
+                    {
+                        best = exe; bestMajor = n;
+                    }
+                }
+            }
+            if (best != null) break;
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// 这版整合包实际要用的 javaw.exe：诊断覆盖 &gt; 本包已绑定的 Java &gt; 官方配的 Java &gt; 自带 jdkNN。
+    /// </summary>
+    public static string ResolveJavaExe(string versionName, int major)
+    {
+        var home = Environment.GetEnvironmentVariable("RUNNEL_JAVA_HOME");
+        if (!string.IsNullOrWhiteSpace(home))
+        {
+            var exe = Path.Combine(home, "bin", "javaw.exe");
+            if (File.Exists(exe)) return exe;
+        }
+        var bound = ReadJavaNote(versionName);
+        if (bound != null) return bound;
+        var official = FindOfficialJavaExe();
+        if (official != null) return official;
+        return Path.Combine(JavaDir(major), "bin", "javaw.exe");
+    }
+
     /// <summary>确保客户端需要的 Java 运行时就绪：优先复用系统已装的同大版本 JDK，否则从镜像下载。</summary>
     public static async Task<Result> EnsureJavaAsync(string versionName, IProgress<string>? progress = null,
         CancellationToken ct = default)
@@ -323,7 +469,31 @@ public static class GameLauncher
         try
         {
             PathUtil.EnsureDirectoriesExist();
-            if (IsJavaReady(major)) return new Result { Success = true, Message = "Java 已就绪" };
+
+            // 1) 这个整合包已经绑定过 Java 且文件还在 → 直接复用，保证「一个包一个 Java」不变。
+            if (ReadJavaNote(versionName) is { } bound)
+            {
+                Log.Information("复用整合包已绑定的 Java: {Version} -> {Exe}", versionName, bound);
+                progress?.Report("Java 已就绪");
+                return new Result { Success = true, Message = "Java 已就绪" };
+            }
+
+            // 2) 官方启动器给这版配过 Java（metadata.log 的 java_path）→ 照抄官方那一版。
+            //    官方 JRE 自带配套的加固认证库；自带的标准 OpenJDK 21 即使补齐依赖也过不了自检。
+            if (FindOfficialJavaExe() is { } official)
+            {
+                BindJava(versionName, official);
+                Log.Information("复用官方启动器配置的 Java: {Version} -> {Exe}", versionName, official);
+                progress?.Report("已复用官方配置的 Java");
+                return new Result { Success = true, Message = "Java 已就绪" };
+            }
+
+            // 3) 自带 jdkNN。
+            if (IsJavaReady(major))
+            {
+                BindJava(versionName, Path.Combine(JavaDir(major), "bin", "javaw.exe"));
+                return new Result { Success = true, Message = "Java 已就绪" };
+            }
 
             foreach (var candidate in FindSystemJdk(major))
             {
@@ -334,6 +504,7 @@ public static class GameLauncher
                     CopyDirectory(candidate, target, skipMods: false);
                     if (IsJavaReady(major))
                     {
+                        BindJava(versionName, Path.Combine(JavaDir(major), "bin", "javaw.exe"));
                         progress?.Report($"已复用系统安装的 JDK {major}");
                         Log.Information("复用系统 JDK{major}: {Path}", major, candidate);
                         return new Result { Success = true, Message = "Java 已就绪" };
@@ -373,6 +544,7 @@ public static class GameLauncher
             if (!IsJavaReady(major))
                 return new Result { Success = false, Message = $"Java {major} 安装失败，请重试" };
 
+            BindJava(versionName, Path.Combine(JavaDir(major), "bin", "javaw.exe"));
             progress?.Report($"Java {major} 已就绪");
             return new Result { Success = true, Message = "Java 已就绪" };
         }
@@ -477,8 +649,11 @@ public static class GameLauncher
             if (!useOfficial && !IsClientInstalled(versionName))
                 return new Result { Success = false, Message = $"客户端 {versionName} 尚未安装" };
             var javaMajor = useOfficial ? 21 : GetRequiredJavaMajor(versionName);
-            if (!IsJavaReady(javaMajor))
-                return new Result { Success = false, Message = $"Java {javaMajor} 尚未安装" };
+            // 智能选 Java：同一套参数下用官方配的 jdk22 能进服，用自带标准 OpenJDK 21 会被静默杀，
+            // 所以按「诊断覆盖 > 本包已绑定 > 官方已配 > 自带 jdkNN」解析，一包一 Java。
+            var javaExe = ResolveJavaExe(versionName, javaMajor);
+            if (!File.Exists(javaExe))
+                return new Result { Success = false, Message = $"Java 尚未就绪：{javaExe}" };
 
             progress?.Report("正在准备游戏目录...");
             string runtimeDir, runtimeMc, mcDir, verDir;
@@ -589,10 +764,6 @@ public static class GameLauncher
                 if (rpc != null) KeepAlive.Add(() => { try { rpc.CloseControlConnection(); } catch { } });
             }
 
-            var javaOverride = Environment.GetEnvironmentVariable("RUNNEL_JAVA_HOME");
-            var javaExe = !string.IsNullOrWhiteSpace(javaOverride)
-                ? Path.Combine(javaOverride, "bin", "javaw.exe")
-                : Path.Combine(JavaDir(javaMajor), "bin", "javaw.exe");
             Log.Information("启动客户端: {Java} 版本={Version} 角色={Role} 服务器={Ip}:{Port} 工作目录={Work}",
                 javaExe, versionName, roleName, serverIp, serverPort, runtimeMc);
             progress?.Report("正在启动游戏...");
