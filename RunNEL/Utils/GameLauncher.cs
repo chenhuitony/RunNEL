@@ -508,7 +508,8 @@ public static class GameLauncher
             if (string.IsNullOrWhiteSpace(jvmArgs) || string.IsNullOrWhiteSpace(gameArgs) || string.IsNullOrWhiteSpace(mainClass))
                 return new Result { Success = false, Message = $"客户端 {versionName} 的启动配置不受支持（缺少 jvm_arguments/parameter_arguments）" };
 
-            int socketPort = NetworkUtil.GetAvailablePort(9876);
+            // 官方启动器用的是 5 位随机端口（实测 11709 / 9942），这里对齐
+            int socketPort = NetworkUtil.GetAvailablePort(10000 + Random.Shared.Next(0, 8000));
             int rpcPort = NetworkUtil.GetAvailablePort(11413);
             if (socketPort <= 0) socketPort = 9876;
             if (rpcPort <= 0) rpcPort = 11413;
@@ -522,10 +523,16 @@ public static class GameLauncher
             var encToken = TokenUtil.GenerateEncryptToken(userToken);
             var protocolVersion = AppState.X19.MPay.GameVersion;
 
-            var jvm = PrefixPaths(jvmArgs, mcDir)
+            // 诊断开关：RUNNEL_RELATIVE=1 且 base==gameDir 时，完全照官方启动器的形状走——
+            // CWD = 客户端目录、jvm/game 参数里保留相对路径、--gameDir .（官方 dump 里就是这么写的）。
+            bool relativeMode = Environment.GetEnvironmentVariable("RUNNEL_RELATIVE") == "1"
+                && string.Equals(runtimeMc.TrimEnd('\\'), mcDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+            var jvm = (relativeMode ? jvmArgs : PrefixPaths(jvmArgs, mcDir))
                 .Replace("-Xmx2G", string.Empty)
                 .Trim();
-            var args = BuildGameArgs(gameArgs, mcDir, runtimeMc, roleName, uuid, versionName);
+            var args = relativeMode
+                ? BuildGameArgsRelative(gameArgs, roleName, uuid, versionName)
+                : BuildGameArgs(gameArgs, mcDir, runtimeMc, roleName, uuid, versionName);
             // 网易 mod 的 native 认证库靠 -Druntime_path 定位（Library.LoadLibrary 读这个属性），
             // 客户端自带 json 里没有，缺了会 "LoadLibrary runtime_path not defined" → Invalid session
             var nativesDir = Path.Combine(verDir, "natives-windows-x86_64");
@@ -547,7 +554,11 @@ public static class GameLauncher
             var jvmExtra = Environment.GetEnvironmentVariable("RUNNEL_JVM_EXTRA");
             if (!string.IsNullOrWhiteSpace(jvmExtra))
                 cmd.Append(jvmExtra).Append(' ');
-            cmd.Append($"-Xmx{maxMemory}M -Xmn128M ")
+            // 诊断开关：对齐官方 -Xmx（实测 2021M），也允许显式去掉 -Xmn
+            var xmxOverride = Environment.GetEnvironmentVariable("RUNNEL_XMX");
+            var xmxValue = int.TryParse(xmxOverride, out var xmxParsed) ? xmxParsed : maxMemory;
+            var xmnPart = Environment.GetEnvironmentVariable("RUNNEL_NO_XMN") == "1" ? " " : " -Xmn128M";
+            cmd.Append($"-Xmx{xmxValue}M{xmnPart} ")
                 .Append(jvm).Append(' ')
                 .Append(mainClass).Append(' ')
                 .Append(args)
@@ -578,7 +589,10 @@ public static class GameLauncher
                 if (rpc != null) KeepAlive.Add(() => { try { rpc.CloseControlConnection(); } catch { } });
             }
 
-            var javaExe = Path.Combine(JavaDir(javaMajor), "bin", "javaw.exe");
+            var javaOverride = Environment.GetEnvironmentVariable("RUNNEL_JAVA_HOME");
+            var javaExe = !string.IsNullOrWhiteSpace(javaOverride)
+                ? Path.Combine(javaOverride, "bin", "javaw.exe")
+                : Path.Combine(JavaDir(javaMajor), "bin", "javaw.exe");
             Log.Information("启动客户端: {Java} 版本={Version} 角色={Role} 服务器={Ip}:{Port} 工作目录={Work}",
                 javaExe, versionName, roleName, serverIp, serverPort, runtimeMc);
             progress?.Report("正在启动游戏...");
@@ -587,7 +601,7 @@ public static class GameLauncher
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                WorkingDirectory = runtimeMc,
+                WorkingDirectory = relativeMode ? mcDir : runtimeMc,
                 RedirectStandardError = true,
                 RedirectStandardOutput = true
             };
@@ -613,7 +627,25 @@ public static class GameLauncher
             // 随后让 dbghost 以调试器身份 attach 上去，抓 0xC0000005 到底是异常还是 ExitProcess。
             var dbghostDll = Environment.GetEnvironmentVariable("RUNNEL_DBGHOST_DLL");
 
-            var process = Process.Start(psi);
+            var parentStub = ParentProcessLauncher.ResolveStub();
+            Process? process = null;
+            if (parentStub != null)
+            {
+                // 原生 CreateProcessW 路径拿不到管道，所以这条路上没有 stdout/stderr 转发
+                psi.RedirectStandardOutput = false;
+                psi.RedirectStandardError = false;
+                try
+                {
+                    process = ParentProcessLauncher.Start(psi, parentStub);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning("父进程伪装启动失败，回退普通启动: {Msg}", ex.Message);
+                    psi.RedirectStandardOutput = true;
+                    psi.RedirectStandardError = true;
+                }
+            }
+            process ??= Process.Start(psi);
             if (process == null)
                 return new Result { Success = false, Message = "游戏进程启动失败" };
 
@@ -635,13 +667,16 @@ public static class GameLauncher
             }
 
             process.EnableRaisingEvents = true;
-            process.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) Log.Debug("[游戏] {Line}", e.Data); };
-            process.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) Log.Warning("[游戏错误] {Line}", e.Data); };
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
+            if (psi.RedirectStandardOutput)
+                process.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) Log.Debug("[游戏] {Line}", e.Data); };
+            if (psi.RedirectStandardError)
+                process.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) Log.Warning("[游戏错误] {Line}", e.Data); };
+            if (psi.RedirectStandardOutput) process.BeginOutputReadLine();
+            if (psi.RedirectStandardError) process.BeginErrorReadLine();
             process.Exited += (_, _) =>
             {
                 Log.Information("游戏进程已退出: pid={Pid}, code={Code}", process.Id, SafeExitCode(process));
+                ParentProcessLauncher.Release(process.Id);
                 lock (Sync)
                 {
                     foreach (var d in KeepAlive) { try { d(); } catch { } }
@@ -655,6 +690,7 @@ public static class GameLauncher
             if (process.HasExited)
             {
                 Log.Error("游戏进程立即退出，退出码 {Code}", SafeExitCode(process));
+                ParentProcessLauncher.Release(process.Id);
                 lock (Sync)
                 {
                     foreach (var d in KeepAlive) { try { d(); } catch { } }
@@ -828,6 +864,16 @@ public static class GameLauncher
         return string.Join(" ", parts);
     }
 
+    /// <summary>只替换占位符，保留 json 里的相对路径（--gameDir . / --assetsDir assets）。</summary>
+    static string BuildGameArgsRelative(string gameArgs, string roleName, string uuid, string versionName)
+        => gameArgs
+            .Replace("${auth_player_name}", roleName)
+            .Replace("${auth_uuid}", uuid)
+            .Replace("${auth_access_token}", "0")
+
+
+            .Replace("${version_name}", versionName);
+
     static string BuildGameArgs(string gameArgs, string mcDir, string runtimeMc, string roleName, string uuid, string versionName)
     {
         var assets = Path.Combine(mcDir, "assets");
@@ -837,17 +883,23 @@ public static class GameLauncher
             .Replace("${auth_player_name}", roleName)
             .Replace("${auth_uuid}", uuid)
             .Replace("${auth_access_token}", "0")
-            .Replace("${clientid}", string.Empty)
-            .Replace("${auth_xuid}", string.Empty)
+
+
             .Replace("${version_name}", versionName);
     }
 
     static string BuildUserProperties(string userId, int rpcPort, string protocolVersion)
     {
         var filterKey = RandomUtil.GetRandomString(32, "abcdefghijklmnopqrstuvwxyz");
+        // 官方启动器给的是真实可写目录（AppData\Local\Netease\MCLauncher\config\fltmp）；
+        // 我们原来传空串，isFilter=true 时客户端消息过滤模块没有落地目录。
+        var filterPath = Environment.GetEnvironmentVariable("RUNNEL_FILTERPATH");
+        if (string.IsNullOrWhiteSpace(filterPath)) filterPath = Path.Combine(PathUtil.CachePath, "fltmp");
+        try { Directory.CreateDirectory(filterPath); } catch { }
+        var filterPathArg = filterPath.Replace('\\', '/');
         var body = $"\\\"uid\\\":[{userId},0],\\\"gameid\\\":[{0},0],\\\"launcherport\\\":[{rpcPort},0]," +
-                   $"\\\"filterkey\\\":[\\\"{filterKey}\\\",\\\"0\\\"],\\\"filterpath\\\":[\\\"\\\",\\\"0\\\"]," +
-                   $"\\\"timedelta\\\":[0,0],\\\"launchversion\\\":[\\\"{protocolVersion}\\\",\\\"0\\\"]";
+                   $"\\\"filterkey\\\":[\\\"{filterKey}\\\",\\\"0\\\"],\\\"filterpath\\\":[\\\"{filterPathArg}\\\",\\\"0\\\"]," +
+                   $"\\\"timedelta\\\":[-1,0],\\\"launchversion\\\":[\\\"{protocolVersion}\\\",\\\"0\\\"]";
         return "\"{" + body + "}\"";
     }
 
@@ -857,8 +909,9 @@ public static class GameLauncher
         {
             // 客户端用 GameType==2(NetGame) 判断“这是网易账号”，否则会走官方 Mojang 认证并失败
             GameType = (int)EnumGType.NetGame,
-            Channel = "netease",
-            TimeDelta = 0,
+            // 官方实测是 a50_sdk_cn（UNISDK 渠道号），我们原来写 netease
+            Channel = "a50_sdk_cn",
+            TimeDelta = -1,
             IsFilter = true,
             LauncherVersion = protocolVersion
         };
