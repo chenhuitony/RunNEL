@@ -86,6 +86,22 @@ public static class ParentProcessLauncher
 
     private static IEnumerable<string> CandidateStubs()
     {
+        // 随程序目录自带的官方启动器（便携版用）：parent\WPFLauncher.exe 优先，
+        // 其次程序目录直下。必须是真的官方 exe（>2MB），以便排除被改名成
+        // WPFLauncher.exe 的 apptest 之类假壳（约 156KB）。
+        foreach (var dir in new[] { Path.Combine(AppContext.BaseDirectory, "parent"), AppContext.BaseDirectory })
+        {
+            var bundled = Path.Combine(dir, "WPFLauncher.exe");
+            var isRealOfficial = false;
+            if (File.Exists(bundled))
+            {
+                try { isRealOfficial = new FileInfo(bundled).Length > 2L * 1024 * 1024; }
+                catch { isRealOfficial = false; }
+            }
+
+            if (isRealOfficial) yield return bundled;
+        }
+
         yield return Path.Combine(PathUtil.CachePath, "parent", "WPFLauncher.exe");
         // 常见安装位置：官方启动器本体
         yield return @"D:\FeverApps\MC\WPFLauncher.exe";
