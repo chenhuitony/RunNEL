@@ -33,6 +33,17 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
+  <!--
+    随包的官方 JRE（从官方启动器 ext\jre-*\jdkNN 原样复制的 jdk22）：只有官方那一版 JRE 带配套的
+    加固认证库，标准 OpenJDK 过不了客户端自检（会静默 0xC0000005 退出）。
+    日常 build 不复制（356MB 拖慢构建），只在 publish 时进发布目录。
+  -->
+  <ItemGroup Condition="Exists('runtime-jre')">
+    <Content Include="runtime-jre\**\*">
+      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
 <ItemGroup>
         <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2"/>
         <PackageReference Include="DotNetty.Buffers" Version="0.7.6"/>

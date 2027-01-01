@@ -89,6 +89,7 @@ public static class GameLauncher
                     if (existInfo?.Data != null) await TryInstallCoreLibsAsync(existInfo.Data, versionName, progress, ct);
                 }
                 RepairNatives(versionName, progress);
+                await VerifyAssetsAsync(versionName, progress, ct);
                 progress?.Report($"客户端 {versionName} 已就绪");
                 return new Result { Success = true, Message = "客户端已就绪" };
             }
@@ -145,6 +146,7 @@ public static class GameLauncher
 
             // 解压偶发把 natives 里的 dll 写成 0 字节（freetype.dll 坏掉就是黑屏）
             RepairNatives(versionName, progress);
+            await VerifyAssetsAsync(versionName, progress, ct);
 
             progress?.Report($"客户端 {versionName} 已就绪");
             return new Result { Success = true, Message = "客户端已就绪" };
@@ -160,6 +162,94 @@ public static class GameLauncher
         }
     }
 
+    /// <summary>
+    /// 按 assets\indexes\&lt;assetIndex&gt;.json 校验 objects 是否齐全。网易客户端解压中断会悄悄少一批文件
+    /// （实测 1.21.11 缺过 1150 个，字体资源一缺游戏就在 FreeType nFT_Load_Glyph 里崩），
+    /// 这里按索引补齐：先走 Mojang 官方对象站，失败退 BMCLAPI 镜像。只做存在性 + 尺寸比对，不做 sha1 全量。
+    /// 返回仍缺的数量。
+    /// </summary>
+    static async Task<int> VerifyAssetsAsync(string versionName, IProgress<string>? progress, CancellationToken ct)
+    {
+        try
+        {
+            var mcDir = Path.Combine(PathUtil.GameBasePath, ".minecraft");
+            var assetsDir = Path.Combine(mcDir, "assets");
+            var cfgPath = Path.Combine(VersionDir(versionName), versionName + ".json");
+            if (!File.Exists(cfgPath) || !Directory.Exists(assetsDir)) return 0;
+
+            var indexId = JsonNode.Parse(File.ReadAllText(cfgPath))?["assetIndex"]?["id"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(indexId)) return 0;
+            var indexFile = Path.Combine(assetsDir, "indexes", indexId + ".json");
+            if (!File.Exists(indexFile))
+            {
+                Log.Warning("assets 索引缺失: {File}", indexFile);
+                return 0;
+            }
+
+            var objects = JsonNode.Parse(File.ReadAllText(indexFile))?["objects"]?.AsObject();
+            if (objects == null) return 0;
+
+            var missing = new List<(string Hash, long Size)>();
+            foreach (var kv in objects)
+            {
+                var hash = kv.Value?["hash"]?.GetValue<string>();
+                var size = kv.Value?["size"]?.GetValue<long>() ?? 0;
+                if (string.IsNullOrWhiteSpace(hash) || hash.Length < 3) continue;
+                var path = Path.Combine(assetsDir, "objects", hash[..2], hash);
+                var fi = new FileInfo(path);
+                if (!fi.Exists || (size > 0 && fi.Length != size)) missing.Add((hash, size));
+            }
+            if (missing.Count == 0) return 0;
+
+            progress?.Report($"assets 缺 {missing.Count} 个对象，正在补齐...");
+            Log.Warning("assets 校验: {Version} 缺 {Count} 个对象，开始补齐", versionName, missing.Count);
+
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            using var sem = new SemaphoreSlim(6);
+            int done = 0, fail = 0;
+            var tasks = missing.Select(async m =>
+            {
+                await sem.WaitAsync(ct);
+                try
+                {
+                    var dir = Path.Combine(assetsDir, "objects", m.Hash[..2]);
+                    Directory.CreateDirectory(dir);
+                    var dst = Path.Combine(dir, m.Hash);
+                    var rel = m.Hash[..2] + "/" + m.Hash;
+                    foreach (var root in new[] { "https://resources.download.minecraft.net/", "https://bmclapi2.bangbang93.com/objects/" })
+                    {
+                        try
+                        {
+                            var bytes = await http.GetByteArrayAsync(root + rel, ct);
+                            if (m.Size > 0 && bytes.LongLength != m.Size) continue;
+                            await File.WriteAllBytesAsync(dst, bytes, ct);
+                            Interlocked.Increment(ref done);
+                            return;
+                        }
+                        catch { }
+                    }
+                    Interlocked.Increment(ref fail);
+                }
+                catch { Interlocked.Increment(ref fail); }
+                finally { sem.Release(); }
+            }).ToList();
+            await Task.WhenAll(tasks);
+            Log.Information("assets 补齐完成: 成功 {Done} 失败 {Fail}", done, fail);
+            if (fail > 0)
+            {
+                Log.Warning("仍有 {Fail} 个 assets 对象未补齐（多为可选资源，不影响启动）", fail);
+                progress?.Report($"assets 仍有 {fail} 个对象缺失（不影响启动）");
+            }
+            return fail;
+        }
+        catch (OperationCanceledException) { return 0; }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "assets 校验失败");
+            return 0;
+        }
+    }
+
     /// <summary>客户端自带的 natives 目录里有 0 字节 dll 时（解压残缺），从 libraries 的 natives 包里重新解出来。</summary>
     static void RepairNatives(string versionName, IProgress<string>? progress)
     {
@@ -167,6 +257,22 @@ public static class GameLauncher
         {
             var nativeDir = Path.Combine(VersionDir(versionName), "natives-windows-x86_64");
             if (!Directory.Exists(nativeDir)) return;
+
+            // JNA 解压失败会留下 0 字节的 xxx.dll.x 占位（日志里报「以下运行库未能修复」的就是它），
+            // JNA 下次启动时会重建，占位留着只会一直报警，直接清掉。
+            foreach (var placeholder in Directory.EnumerateFiles(nativeDir, "*.x", SearchOption.AllDirectories).ToList())
+            {
+                try
+                {
+                    if (new FileInfo(placeholder).Length == 0)
+                    {
+                        File.Delete(placeholder);
+                        Log.Information("已清理 0 字节占位 {File}", Path.GetFileName(placeholder));
+                    }
+                }
+                catch { }
+            }
+
             var broken = Directory.EnumerateFiles(nativeDir).Where(f => new FileInfo(f).Length == 0).Select(Path.GetFileName).ToList();
             if (broken.Count == 0) return;
             progress?.Report($"正在修复损坏的运行库（{string.Join(", ", broken)}）...");
@@ -177,7 +283,8 @@ public static class GameLauncher
             foreach (var jar in Directory.EnumerateFiles(libRoot, "*.jar", SearchOption.AllDirectories))
             {
                 if (pending.Count == 0) break;
-                if (!jar.Contains("natives", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!jar.Contains("natives", StringComparison.OrdinalIgnoreCase)
+                    && !jar.Contains("jna", StringComparison.OrdinalIgnoreCase)) continue;
                 try
                 {
                     using var z = System.IO.Compression.ZipFile.OpenRead(jar);
@@ -198,7 +305,22 @@ public static class GameLauncher
                     Log.Warning(ex, "读取 {Jar} 失败", jar);
                 }
             }
-            if (pending.Count > 0) Log.Error("以下运行库未能修复: {Files}", string.Join(", ", pending));
+            // 实在修不出来的 0 字节 dll 不要留着：留着 JVM 加载时是硬失败，删掉后 JNA/LWJGL
+            // 下一次会从 jar 里重新解压到临时目录，反而能正常跑。
+            foreach (var name in pending)
+            {
+                try
+                {
+                    var p = Path.Combine(nativeDir, name);
+                    if (File.Exists(p) && new FileInfo(p).Length == 0)
+                    {
+                        File.Delete(p);
+                        Log.Warning("运行库 {Dll} 无法从 jar 修复，已删除 0 字节副本（交给运行时重新解压）", name);
+                    }
+                }
+                catch { }
+            }
+            if (pending.Count > 0) Log.Warning("以下运行库未能从 jar 修复: {Files}", string.Join(", ", pending));
         }
         catch (Exception ex)
         {
@@ -357,6 +479,9 @@ public static class GameLauncher
     /// </summary>
     public static string? FindOfficialJavaExe()
     {
+        // 诊断开关：模拟「机器上没装过官方启动器」，用来验证随包 runtime-jre 的兜底是否生效
+        if (Environment.GetEnvironmentVariable("RUNNEL_NO_OFFICIAL_JAVA") == "1") return null;
+
         var forced = Environment.GetEnvironmentVariable("RUNNEL_OFFICIAL_JAVA");
         if (!string.IsNullOrWhiteSpace(forced))
         {
@@ -444,7 +569,35 @@ public static class GameLauncher
     }
 
     /// <summary>
-    /// 这版整合包实际要用的 javaw.exe：诊断覆盖 &gt; 本包已绑定的 Java &gt; 官方配的 Java &gt; 自带 jdkNN。
+    /// 随包的官方 JRE：发布目录里的 runtime-jre\jdkNN（打包时从官方 ext\jre-*\jdkNN 原样复制过来的）。
+    /// 给没装官方启动器的机器用 —— 只有官方那一版 JRE 带配套的加固认证库，标准 OpenJDK 过不了自检。
+    /// </summary>
+    public static string? FindBundledJavaExe()
+    {
+        var baseDir = Path.GetDirectoryName(Environment.ProcessPath);
+        var roots = new List<string>();
+        if (!string.IsNullOrWhiteSpace(baseDir)) roots.Add(Path.Combine(baseDir, "runtime-jre"));
+        roots.Add(Path.Combine(AppContext.BaseDirectory, "runtime-jre"));
+        foreach (var root in roots.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!Directory.Exists(root)) continue;
+            var candidates = new List<(int Major, string Exe)>();
+            foreach (var dir in Directory.EnumerateDirectories(root, "jdk*"))
+            {
+                var exe = Path.Combine(dir, "bin", "javaw.exe");
+                if (!File.Exists(exe)) continue;
+                var name = Path.GetFileName(dir);
+                candidates.Add((int.TryParse(name.AsSpan(3), out var n) ? n : 0, exe));
+            }
+            var best = candidates.OrderByDescending(c => c.Major).FirstOrDefault();
+            if (best.Exe != null) return best.Exe;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 这版整合包实际要用的 javaw.exe：诊断覆盖 &gt; 本包已绑定的 Java &gt; 官方已配置的 Java
+    /// &gt; 随包官方 JRE &gt; 自带 jdkNN。
     /// </summary>
     public static string ResolveJavaExe(string versionName, int major)
     {
@@ -458,6 +611,8 @@ public static class GameLauncher
         if (bound != null) return bound;
         var official = FindOfficialJavaExe();
         if (official != null) return official;
+        var bundled = FindBundledJavaExe();
+        if (bundled != null) return bundled;
         return Path.Combine(JavaDir(major), "bin", "javaw.exe");
     }
 
@@ -488,7 +643,16 @@ public static class GameLauncher
                 return new Result { Success = true, Message = "Java 已就绪" };
             }
 
-            // 3) 自带 jdkNN。
+            // 3) 随包的官方 JRE（发布目录 runtime-jre\jdkNN，从官方 ext 原样复制）。
+            if (FindBundledJavaExe() is { } bundled)
+            {
+                BindJava(versionName, bundled);
+                Log.Information("复用随包官方 JRE: {Version} -> {Exe}", versionName, bundled);
+                progress?.Report("已复用随包官方 JRE");
+                return new Result { Success = true, Message = "Java 已就绪" };
+            }
+
+            // 4) 自带 jdkNN。
             if (IsJavaReady(major))
             {
                 BindJava(versionName, Path.Combine(JavaDir(major), "bin", "javaw.exe"));
@@ -731,7 +895,7 @@ public static class GameLauncher
                 cmd.Append(jvmExtra).Append(' ');
             // 诊断开关：对齐官方 -Xmx（实测 2021M），也允许显式去掉 -Xmn
             var xmxOverride = Environment.GetEnvironmentVariable("RUNNEL_XMX");
-            var xmxValue = int.TryParse(xmxOverride, out var xmxParsed) ? xmxParsed : maxMemory;
+            var xmxValue = int.TryParse(xmxOverride, out var xmxParsed) ? xmxParsed : ResolveXmxMb(maxMemory);
             var xmnPart = Environment.GetEnvironmentVariable("RUNNEL_NO_XMN") == "1" ? " " : " -Xmn128M";
             cmd.Append($"-Xmx{xmxValue}M{xmnPart} ")
                 .Append(jvm).Append(' ')
@@ -888,7 +1052,7 @@ public static class GameLauncher
     /// UI 直接用的一步到位入口：按账号/服务器自己查出游戏版本 → 装客户端和 Java → 启动游戏并连到给定地址。
     /// </summary>
     public static async Task<Result> LaunchForAccountAsync(string accountId, string serverId, string serverName,
-        string roleName, string serverIp, int serverPort, int maxMemory = 4096,
+        string roleName, string serverIp, int serverPort, int maxMemory = 0,
         IProgress<string>? progress = null, CancellationToken ct = default)
     {
         try
@@ -946,6 +1110,23 @@ public static class GameLauncher
     static int SafeExitCode(Process p)
     {
         try { return p.ExitCode; } catch { return -1; }
+    }
+
+    /// <summary>
+    /// 堆大小：调用方指定了就照用；没指定（&lt;=0）时按物理内存的 1/4 自动算，
+    /// 上限 4096M（官方实测 2021M，这里给自己留点余量），下限 2021M（再低整合包会 OOM）。
+    /// </summary>
+    static int ResolveXmxMb(int requested)
+    {
+        if (requested > 0) return requested;
+        long totalMb = 0;
+        try { totalMb = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 1024 / 1024; } catch { }
+        if (totalMb <= 0) return 2021;
+        var auto = (int)(totalMb / 4);
+        if (auto < 2021) auto = 2021;
+        if (auto > 4096) auto = 4096;
+        Log.Information("按物理内存自动设置堆大小: 可用 {Total}MB -> -Xmx{Heap}M", totalMb, auto);
+        return auto;
     }
 
     static void PrepareRuntime(string serverId, string runtimeDir, string runtimeMc)

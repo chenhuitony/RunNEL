@@ -23,3 +23,6 @@ heypixel
 *.pat
 token.txt
 .git-credentials
+
+# 随包的官方 JRE（356MB，从官方启动器 ext 复制，不进版本库）
+runtime-jre

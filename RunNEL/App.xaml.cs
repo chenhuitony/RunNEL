@@ -39,6 +39,13 @@ namespace RunNEL
         {
             InitializeComponent();
             this.UnhandledException += App_UnhandledException;
+            // 主程序被强杀（崩溃/被拦截/任务管理器结束）时 Serilog 的缓冲不会落盘，
+            // 之前 logs\*.log 出现过 0 字节，导致主程序路径完全没证据。这里兜住两个退出时机。
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { Log.CloseAndFlush(); } catch { } };
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            {
+                try { Log.Fatal(e.ExceptionObject as Exception, "应用域未处理异常"); Log.CloseAndFlush(); } catch { }
+            };
         }
 
         protected override void OnLaunched(LaunchActivatedEventArgs args)
@@ -78,11 +85,18 @@ namespace RunNEL
                 var fileName = DateTime.Now.ToString("yyyy-MM-dd-HHmm-ss") + ".log";
                 var filePath = Path.Combine(logDir, fileName);
                 var isDebug = Manager.SettingManager.Instance.Get().Debug;
+                // Serilog 自己的内部错误也要留证据（sink 抛异常时默认吞掉）
+                Serilog.Debugging.SelfLog.Enable(msg =>
+                {
+                    try { File.AppendAllText(Path.Combine(logDir, "serilog-selflog.txt"), DateTime.Now.ToString("HH:mm:ss ") + msg + Environment.NewLine); }
+                    catch { }
+                });
                 var logConfig = new LoggerConfiguration()
                     .MinimumLevel.Is(isDebug ? Serilog.Events.LogEventLevel.Debug : Serilog.Events.LogEventLevel.Information)
                     .WriteTo.Console()
                     .WriteTo.Sink(UiLog.CreateSink())
-                    .WriteTo.File(filePath);
+                    // 每秒强制刷盘：进程被 TerminateProcess 时不会执行 flush，默认缓冲会留下 0 字节文件
+                    .WriteTo.File(filePath, flushToDiskInterval: TimeSpan.FromSeconds(1));
                 Log.Logger = logConfig.CreateLogger();
                 Log.Information("日志已创建: {filePath}, Debug={isDebug}", filePath, isDebug);
             }
